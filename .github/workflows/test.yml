@@ -5,7 +5,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m unittest -v
+      - run: python3 -m unittest -v
+      - run: python3 tools/record_checkout.py > "$RUNNER_TEMP/release-checkout.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checkout-test-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-checkout.json
+          if-no-files-found: error
