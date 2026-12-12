@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from index import build, query
+from index import build, query, read_source, search_table
 
 
 class SearchTests(unittest.TestCase):
@@ -86,6 +86,76 @@ class SearchTests(unittest.TestCase):
             if r["path"] == "bad.py"
         )
         self.assertTrue(bad["parse_error"])
+
+    def test_other_snapshots_leave_results_unchanged(self):
+        revision = self.first["revision"]
+        (self.repo / "a.py").write_text("# " + "renew " * 15 + "invoice\n")
+        (self.repo / "b.py").write_text("# renew " + "invoice " * 15 + "\n")
+        self.commit()
+        visible = build(self.db, "sample", self.repo, "HEAD")["revision"]
+        before = query(self.db, "sample", visible, "renew invoice", 1)
+        self.assertEqual([row["path"] for row in before], ["a.py"])
+        (self.repo / "billing.py").write_text(
+            "def renew():\n    # restricted\n    return 9\n"
+        )
+        self.git("rm", "a.py", "b.py")
+        for i in range(12):
+            (self.repo / f"restricted_{i}.py").write_text("# " + "renew " * 15 + "\n")
+        self.commit()
+        other = build(self.db, "restricted", self.repo, "HEAD")
+        self.assertEqual(query(self.db, "sample", visible, "renew invoice", 1), before)
+        self.assertEqual(query(self.db, "sample", revision, "restricted"), [])
+        self.assertNotIn(
+            "restricted",
+            read_source(self.db, "sample", revision, "billing.py")["source"],
+        )
+        with self.assertRaises(ValueError):
+            read_source(self.db, "sample", other["revision"], "billing.py")
+
+    def test_snapshot_replacement_rolls_back_both_index_and_paths(self):
+        revision = self.first["revision"]
+        before = query(self.db, "sample", revision, "renew")
+        self.db.execute("""CREATE TRIGGER break_rebuild BEFORE INSERT ON files
+            WHEN NEW.path = 'legacy.py' BEGIN SELECT RAISE(ABORT, 'interrupted rebuild'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted rebuild"):
+            build(self.db, "sample", self.repo, revision)
+        self.assertEqual(query(self.db, "sample", revision, "renew"), before)
+
+    def test_legacy_database_reads_exact_snapshot(self):
+        revision = self.first["revision"]
+        before = query(self.db, "sample", revision, "renew")
+        table = search_table("sample", revision)
+        self.db.execute(
+            "CREATE VIRTUAL TABLE search USING fts5(repo UNINDEXED, rev UNINDEXED, path, symbols, source)"
+        )
+        self.db.execute(
+            f"INSERT INTO search SELECT 'sample', ?, path, symbols, source FROM {table}",
+            (revision,),
+        )
+        self.db.execute(f"DROP TABLE {table}")
+        self.db.commit()
+        self.assertEqual(query(self.db, "sample", revision, "renew"), before)
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM sqlite_temp_master").fetchone(), (0,)
+        )
+
+    def test_delete_only_affects_new_revision(self):
+        self.git("rm", "legacy.py")
+        self.commit()
+        latest = build(self.db, "sample", self.repo, "HEAD")
+        self.assertEqual(
+            [
+                row["path"]
+                for row in query(self.db, "sample", latest["revision"], "renew")
+            ],
+            ["billing.py"],
+        )
+        self.assertEqual(
+            read_source(self.db, "sample", self.first["revision"], "legacy.py")[
+                "symbols"
+            ][0]["name"],
+            "renew",
+        )
 
 
 if __name__ == "__main__":
