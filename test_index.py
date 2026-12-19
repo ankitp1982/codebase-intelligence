@@ -3,8 +3,9 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from index import build, query, read_source, search_table
+from index import build, definitions, query, read_source, search_table
 
 
 class SearchTests(unittest.TestCase):
@@ -36,6 +37,32 @@ class SearchTests(unittest.TestCase):
         rows = query(self.db, "sample", self.first["revision"], "renew")
         self.assertEqual({r["path"] for r in rows}, {"billing.py", "legacy.py"})
         self.assertTrue(all(r["symbols"][0]["line"] == 1 and r["blob"] for r in rows))
+
+    def test_exact_definition_ahead_of_frequent_reference(self):
+        (self.repo / "billing.py").write_text(
+            "def renew():\n    return 1\n" + "# additional context\n" * 300
+        )
+        (self.repo / "mentions.py").write_text("# " + "renew " * 30 + "\n")
+        self.git("rm", "legacy.py")
+        self.commit()
+        revision = build(self.db, "sample", self.repo, "HEAD")["revision"]
+        self.assertEqual(query(self.db, "sample", revision, "renew", 1)[0]["path"], "billing.py")
+        self.assertEqual(
+            query(self.db, "sample", revision, "renew", 1, symbol_boost=False)[0]["path"],
+            "mentions.py",
+        )
+
+    def test_directory_scope_uses_full_segments(self):
+        for name in ("app", "app_test"):
+            directory = self.repo / name
+            directory.mkdir()
+            (directory / "billing.py").write_text("def renew(): return 1\n")
+        self.commit()
+        revision = build(self.db, "sample", self.repo, "HEAD")["revision"]
+        rows = query(self.db, "sample", revision, "renew", under="app/")
+        self.assertEqual([row["path"] for row in rows], ["app/billing.py"])
+        with self.assertRaises(ValueError):
+            query(self.db, "sample", revision, "renew", under="app/..")
 
     def test_rename_reuses_content(self):
         self.git("mv", "legacy.py", "old.py")
@@ -156,6 +183,36 @@ class SearchTests(unittest.TestCase):
             ][0]["name"],
             "renew",
         )
+
+    def test_snapshot_keeps_the_parser_version_used_during_build(self):
+        first_revision = self.first["revision"]
+        (self.repo / "readme.txt").write_text("next revision with identical Python")
+        self.commit()
+        with patch("index.PARSER_VERSION", 3):
+            next_build = build(self.db, "sample", self.repo, "HEAD")
+        self.assertEqual(next_build["parsed"], 2)
+        self.assertEqual(
+            query(self.db, "sample", first_revision, "renew")[0]["parser_version"], 2
+        )
+        self.assertEqual(
+            read_source(self.db, "sample", next_build["revision"], "billing.py")[
+                "parser_version"
+            ],
+            3,
+        )
+
+    def test_exact_lookup_disambiguates_same_named_methods(self):
+        (self.repo / "adapter.py").write_text(
+            "class Adapter:\n    def renew(self): pass\nclass Other:\n    def renew(self): pass\n"
+        )
+        (self.repo / "decoy.py").write_text("# Adapter.renew\n")
+        self.commit()
+        revision = build(self.db, "sample", self.repo, "HEAD")["revision"]
+        hits = definitions(self.db, "sample", revision, "Adapter.renew")
+        self.assertEqual(
+            [(row["path"], row["symbol"]["line"]) for row in hits], [("adapter.py", 2)]
+        )
+        self.assertEqual(len(definitions(self.db, "sample", revision, "renew")), 4)
 
 
 if __name__ == "__main__":

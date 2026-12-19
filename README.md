@@ -1,20 +1,19 @@
 # Codebase intelligence
 
-A local, revision-scoped Python source index. SQLite FTS5 ranks lexical matches with a symbol-name boost; AST records retain definition lines. Blob IDs let unchanged or renamed sources reuse parsed content across commits. Each result identifies repository, commit, path and blob.
-
-Requires Python 3.10 or later.
+A local, revision-scoped Python source index. SQLite FTS5 ranks lexical matches. Exact single-name definitions come first, with AST records retaining definition lines. Blob IDs let unchanged or renamed sources reuse parsed content across commits. Each result identifies repository, commit, path and blob.
 
 ```sh
-python3 run_experiment.py
-python3 -m unittest -v
-python3 index.py index.sqlite build example /path/to/repo HEAD
-python3 index.py index.sqlite search example COMMIT_FROM_BUILD renew
+python -m unittest -v
+python index.py index.sqlite build example /path/to/repo HEAD
+python index.py index.sqlite search example COMMIT_FROM_BUILD renew --under services
+python index.py index.sqlite definition example COMMIT_FROM_BUILD Adapter.renew
+python index.py index.sqlite source example COMMIT_FROM_BUILD billing.py
 ```
 
-Use a separate local database for each trust boundary. The index stores source text, including historic commits; do not publish it or index sensitive repositories without authorization. Search requires the exact indexed revision, not an implicit latest. This version indexes committed UTF-8 Python files only; it does not resolve call graphs, access permissions, runtime edges or embeddings. FTS ranking is a lexical baseline, not a measure of semantic correctness.
+Use a separate local database for each trust boundary. The database stores historic source text. Search takes an exact revision. Use `--under` to limit a search to a directory, for example when references in tests outrank application files. Each revision has its own search corpus, so new snapshots leave earlier rankings stable. The exact definition command reports the enclosing class or function where available. Source lookup returns committed UTF-8 text and its blob ID.
 
 ## Inspect reuse
 
-Run `python3 run_experiment.py`. It creates a committed repository with two definitions sharing the name renew, renames one file without changing its content, then edits the other file. The output reports the number of parsed versus reused blobs at each revision and the matching paths after the edit. The initial index is not overwritten, so the old revision remains inspectable.
+Run `python run_experiment.py` to measure blob reuse across a rename and compare path and source ranking with symbol-weighted ranking at the same result limit. The fixture reports recall at two results, warm query time, and database size.
 
-The database deliberately keeps a snapshot table instead of using the current filesystem as the source of truth. It indexes individual source files; it does not infer which similarly named function is invoked at a call site. FTS ranks results using only source from the requested revision. Exact revision filtering is mandatory, but scores are only comparable inside the same revision and query. For a production context service, partition storage by authorization boundary, maintain a retention policy and measure the retrieval quality on independent tasks.
+The parser version and searchable rows are committed together. A rebuild can publish a newer parser version without replacing the stored results for other commits. The database retains snapshots until the operator replaces it. Build a new database with the revisions you want to keep when reducing disk usage or retaining a narrower set of source history.
